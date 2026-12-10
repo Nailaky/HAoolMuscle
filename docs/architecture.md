@@ -64,8 +64,9 @@ Rôles :
   120 caractères max, horodatage `millis()`.
 - **Diffusion** : chaque ligne reçue va (a) à la lambda robot par un trigger
   `on_line`, (b) à tous les clients TCP.
-- **Émission arbitrée** : une seule file de sortie vers le moteur, espacement
-  minimal entre lignes (3 ms aujourd'hui dans la lambda, réglable), chaque
+- **Émission** : la logique robot écrit directement sur l'UART (flush puis
+  pause de 3 ms, réglable), sans file, pour ne subir aucune latence ; seules
+  les lignes des clients passent par une file. Chaque
   ligne envoyée est aussi diffusée aux clients avec son origine (`LOCAL` ou
   `C<n>`), ce qui permet au terminal de distinguer l'écho d'une commande de
   l'ESP32 de celui d'une commande de l'utilisateur.

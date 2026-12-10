@@ -57,9 +57,13 @@ class CM1Bridge : public Component, public uart::UARTDevice {
   void add_on_line_callback(std::function<void(const std::string &)> &&cb) { this->on_line_.add(std::move(cb)); }
 
   // --- interface pour la logique embarquée (lambdas du YAML)
-  /// Envoie une ligne CML au moteur au nom de la logique locale (prioritaire).
+  /// Envoie une ligne CML au moteur au nom de la logique locale : écriture immédiate
+  /// sur l'UART, flush puis pause min_spacing, sans file (le pont n'ajoute aucune latence).
   /// En mode maintenance, seules « * » et « *1 » passent. Retourne faux si refusée.
   bool send_local(const std::string &line);
+  /// Lit tout de suite ce que le moteur a envoyé (déclenche on_line). À appeler au début
+  /// de la boucle de pilotage pour traiter les réponses sans attendre le passage du pont.
+  void poll() { this->read_uart_(); }
   /// La logique locale signale qu'un mouvement ou le démarrage est en cours.
   void set_busy(bool busy);
   /// La logique locale signale que le moteur est en alarme.
@@ -101,6 +105,7 @@ class CM1Bridge : public Component, public uart::UARTDevice {
   void cleanup_clients_();
   void read_uart_();
   void write_uart_();
+  void write_line_(const std::string &line, const std::string &origin);
   void handle_client_line_(Client &client, const std::string &line);
   void send_to_(Client &client, const std::string &text);
   void broadcast_(const std::string &text);
@@ -123,8 +128,8 @@ class CM1Bridge : public Component, public uart::UARTDevice {
   uint8_t next_client_index_{1};
 
   std::string rx_line_;
-  std::deque<TxItem> tx_local_;
   std::deque<TxItem> tx_clients_;
+  uint32_t last_accept_ms_{0};
   uint32_t last_tx_ms_{0};
   uint32_t next_tx_delay_ms_{0};
 

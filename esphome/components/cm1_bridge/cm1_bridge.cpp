@@ -47,10 +47,12 @@ void CM1Bridge::setup() {
 void CM1Bridge::loop() {
   this->read_uart_();
   this->accept_();
-  this->read_clients_();
-  this->write_uart_();
-  this->flush_clients_();
-  this->cleanup_clients_();
+  if (!this->clients_.empty()) {
+    this->read_clients_();
+    this->write_uart_();
+    this->flush_clients_();
+    this->cleanup_clients_();
+  }
 
   // sortie automatique de maintenance si plus aucun client
   if (this->maintenance_ && this->clients_.empty() && this->maint_timeout_ms_ > 0 && this->no_client_since_ != 0 &&
@@ -89,8 +91,9 @@ void CM1Bridge::read_uart_() {
       if (!this->rx_line_.empty()) {
         std::string line;
         line.swap(this->rx_line_);
-        ESP_LOGD(TAG, "< %s", line.c_str());
-        this->broadcast_("RX " + std::to_string(millis()) + " " + line + "\n");
+        ESP_LOGV(TAG, "< %s", line.c_str());
+        if (!this->clients_.empty())
+          this->broadcast_("RX " + std::to_string(millis()) + " " + line + "\n");
         this->on_line_.call(line);
       }
     } else if (c >= 32 && c < 127 && this->rx_line_.size() < this->max_line_length_) {
@@ -99,36 +102,40 @@ void CM1Bridge::read_uart_() {
   }
 }
 
-void CM1Bridge::write_uart_() {
-  if (this->tx_local_.empty() && this->tx_clients_.empty())
-    return;
+void CM1Bridge::write_line_(const std::string &line, const std::string &origin) {
   const uint32_t now = millis();
-  if (now - this->last_tx_ms_ < this->next_tx_delay_ms_)
-    return;
-  TxItem item;
-  if (!this->tx_local_.empty()) {
-    item = std::move(this->tx_local_.front());
-    this->tx_local_.pop_front();
-  } else {
-    item = std::move(this->tx_clients_.front());
-    this->tx_clients_.pop_front();
-  }
-  std::string out = item.line + "\r";
+  std::string out = line + "\r";
   this->write_array(reinterpret_cast<const uint8_t *>(out.data()), out.size());
-  ESP_LOGD(TAG, "> [%s] %s", item.origin.c_str(), item.line.c_str());
-  this->broadcast_("TX " + std::to_string(now) + " " + item.origin + " " + item.line + "\n");
+  ESP_LOGV(TAG, "> [%s] %s", origin.c_str(), line.c_str());
+  if (!this->clients_.empty())
+    this->broadcast_("TX " + std::to_string(now) + " " + origin + " " + line + "\n");
   this->last_tx_ms_ = now;
-  if (item.line.rfind("?85", 0) == 0) {
+  if (line.rfind("?85", 0) == 0) {
     this->last_info_query_ms_ = now;
     this->info_query_seen_ = true;
   }
-  // espacement : temps d'émission de la ligne (10 bits par octet) + marge configurée
+  // espacement des lignes des clients : temps d'émission (10 bits par octet) + marge configurée
   uint32_t baud = this->parent_ != nullptr ? this->parent_->get_baud_rate() : 38400;
   if (baud == 0)
     baud = 38400;
   this->next_tx_delay_ms_ = this->min_spacing_ms_ + (uint32_t) (out.size() * 10000UL / baud);
 }
 
+// Lignes des clients TCP uniquement : une par passage, espacées. La logique locale
+// n'attend jamais derrière cette file (voir send_local).
+void CM1Bridge::write_uart_() {
+  if (this->tx_clients_.empty())
+    return;
+  if (millis() - this->last_tx_ms_ < this->next_tx_delay_ms_)
+    return;
+  TxItem item = std::move(this->tx_clients_.front());
+  this->tx_clients_.pop_front();
+  this->write_line_(item.line, item.origin);
+}
+
+// Chemin direct, identique au YAML d'avant le pont : la ligne part tout de suite sur
+// l'UART (écriture, flush, pause min_spacing), sans file, qu'un client soit connecté ou
+// non. Le pont ne ralentit pas la logique embarquée.
 bool CM1Bridge::send_local(const std::string &line) {
   std::string l = trim_(line);
   if (l.empty())
@@ -137,11 +144,14 @@ bool CM1Bridge::send_local(const std::string &line) {
     ESP_LOGW(TAG, "Envoi local refusé en maintenance : %s", l.c_str());
     return false;
   }
-  if (this->tx_local_.size() >= MAX_QUEUE) {
-    ESP_LOGW(TAG, "File locale pleine, ligne ignorée : %s", l.c_str());
-    return false;
-  }
-  this->tx_local_.push_back({l, "LOCAL"});
+  // une ligne d'un client vient de partir : on laisse finir son émission
+  const uint32_t since = millis() - this->last_tx_ms_;
+  if (since < this->next_tx_delay_ms_)
+    delay(this->next_tx_delay_ms_ - since);
+  this->write_line_(l, "LOCAL");
+  this->flush();
+  delay(this->min_spacing_ms_);
+  this->next_tx_delay_ms_ = 0;
   return true;
 }
 
@@ -214,6 +224,10 @@ bool CM1Bridge::ip_allowed_(uint32_t ip) const {
 void CM1Bridge::accept_() {
   if (this->socket_ == nullptr)
     return;
+  const uint32_t now = millis();
+  if (now - this->last_accept_ms_ < 50)
+    return;
+  this->last_accept_ms_ = now;
   struct sockaddr_storage client_addr;
   socklen_t client_addrlen = sizeof(client_addr);
   std::unique_ptr<socket::Socket> sock =

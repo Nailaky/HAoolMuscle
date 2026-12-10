@@ -41,8 +41,9 @@ L'application y ajoute sa propre horloge murale à la réception.
 ## Règles
 
 - Le pont diffuse chaque ligne `RX` et `TX` à tous les clients connectés.
-- Une seule file de sortie vers le moteur, espacement minimal entre lignes
-  (3 ms par défaut) ; la logique robot est prioritaire en mode normal.
+- La logique robot écrit directement sur l'UART (écriture, flush, pause de
+  3 ms par défaut), sans file : le pont n'ajoute aucune latence, qu'un client
+  soit connecté ou non. Seules les lignes des clients passent par une file.
 - En mode maintenance, la logique robot est suspendue : entrées GPIO
   ignorées, aucun envoi `LOCAL`.
 - Si tous les clients se déconnectent en mode maintenance, le pont revient

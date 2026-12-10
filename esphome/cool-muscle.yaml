@@ -557,6 +557,7 @@ interval:
           };
 
           // ---------- 1. réception des réponses du moteur (via cm1_bridge) ----------
+          id(cm1).poll();                               // lecture immédiate de l'UART
           if (!id(rx_lines).empty()) {
             std::vector<std::string> lines;
             lines.swap(id(rx_lines));
