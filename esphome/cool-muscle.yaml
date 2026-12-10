@@ -379,7 +379,7 @@ interval:
           static bool kknown[100];
           static int st = 0;                 // 0 repos, 1 mouvement, 2 alarme
           static uint32_t move_start = 0, move_expected = 0, last_poll = 0;
-          static uint32_t alarm_t = 0, pos_poll_at = 0, raw_info_t = 0;
+          static uint32_t alarm_t = 0, pos_poll_at = 0;
           static bool saw_running = false, status_this_move = false, resync = false;
           static int last_status = -1, recover_tries = 0, fault_count = 0;
           static int64_t zero_ref = 0;       // base au moment du dernier zéro
@@ -490,8 +490,9 @@ interval:
               }
             }
             // le moteur vient de (re)démarrer -> on refait la configuration
-            if (phase == 10 && l.find("FW") != std::string::npos &&
-                l.find("ID") != std::string::npos && now - raw_info_t > 2000) {
+            // (pas si la bannière répond à un ?85 envoyé par l'ESP32 ou par l'application)
+            if (phase == 10 && !id(cm1).maintenance() && l.find("FW") != std::string::npos &&
+                l.find("ID") != std::string::npos && !id(cm1).info_query_recent(2000)) {
               ESP_LOGW("cm1", "Redémarrage du moteur détecté");
               id(cmd_queue).clear();
               st = 0;
@@ -593,10 +594,7 @@ interval:
           }
 
           // ---------- 3. commandes CML manuelles (Home Assistant) ----------
-          for (auto &r : id(raw_queue)) {
-            if (r.rfind("?85", 0) == 0) raw_info_t = now;
-            send(r);
-          }
+          for (auto &r : id(raw_queue)) send(r);
           id(raw_queue).clear();
 
           // ---------- 4. démarrage / configuration / resynchronisation ----------
@@ -611,7 +609,6 @@ interval:
                 if (now - phase_t > 1500) {
                   for (int i = 0; i < 100; i++) kknown[i] = false;
                   send("?85.1");
-                  raw_info_t = now;
                   tries = 1;
                   phase_t = now;
                   phase = 2;
@@ -623,7 +620,7 @@ interval:
                   phase_t = now;
                   phase = 3;
                 } else if (now - phase_t > 600) {
-                  if (tries < 3) { send("?85.1"); raw_info_t = now; tries++; phase_t = now; }
+                  if (tries < 3) { send("?85.1"); tries++; phase_t = now; }
                   else {
                     ESP_LOGW("cm1", "Aucune réponse du moteur : mode temporisé");
                     phase = 4; k_index = 0; need_reset = false; phase_t = now;

@@ -14,3 +14,4 @@ esphome/secrets.yaml
 Thumbs.db
 esphome/.dev/
 cool_muscle_studio/backend/var/
+esphome/local/

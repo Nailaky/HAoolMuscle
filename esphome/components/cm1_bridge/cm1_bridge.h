@@ -67,6 +67,10 @@ class CM1Bridge : public Component, public uart::UARTDevice {
   /// Demande d'entrée ou de sortie du mode maintenance. Retourne vrai si accepté.
   bool request_maintenance(bool on);
   bool maintenance() const { return this->maintenance_; }
+  /// Vrai si une requête « ?85 » (bannière ID/FW) a été envoyée au moteur depuis moins de
+  /// `window_ms`, par la logique locale ou par un client. Sert à distinguer une bannière
+  /// demandée d'un vrai redémarrage du moteur.
+  bool info_query_recent(uint32_t window_ms) const;
   bool busy() const { return this->busy_; }
   size_t client_count() const { return this->clients_.size(); }
 
@@ -129,6 +133,8 @@ class CM1Bridge : public Component, public uart::UARTDevice {
   bool alarm_{false};
   bool last_published_busy_{false};
   uint32_t no_client_since_{0};
+  uint32_t last_info_query_ms_{0};
+  bool info_query_seen_{false};
 
   CallbackManager<void(const std::string &)> on_line_;
 #ifdef USE_BINARY_SENSOR

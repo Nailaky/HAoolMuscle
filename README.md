@@ -16,7 +16,7 @@ Windows *Control Room*, en mieux, avec une interface entièrement en français.
 | Dossier | Rôle |
 |---|---|
 | `cool_muscle_studio/` | L'app Home Assistant (ex add-on) avec ingress : backend Python `cmstudio`, tests, configuration d'app. |
-| `esphome/` | `cool-muscle.yaml` (configuration de l'ESP32) et, à l'étape 1, le composant externe `cm1_bridge`. |
+| `esphome/` | `cool-muscle.yaml` (ESP32-S3 DevKit), `pr-v2.yaml` (carte PR-V2 : LED d'état, sorties vers le robot, mode manuel, arrêt d'urgence verrouillé) et le composant externe `cm1_bridge`. |
 | `reference/cml_reference.yaml` | Base de données du protocole CML : commandes, requêtes, registres, paramètres K, états, avec sources et statut (documenté / à confirmer / conflit). |
 | `docs/` | Architecture, protocole TCP du pont, questions ouvertes. |
 

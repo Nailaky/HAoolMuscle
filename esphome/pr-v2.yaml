@@ -1,0 +1,1127 @@
+# Board: Generic ESP32-S3 Board (Generic)
+# Definition: definitions/boards/generic-esp32s3/manifest.yaml
+#
+# Carte PR-V2 -> Cool Muscle CM1, avec le pont série cm1_bridge pour
+# l'application Cool Muscle Studio (Home Assistant), port TCP 6638.
+#
+# Pont série :
+#   En mode normal, l'application ne peut que lire (?96, ?99, K37...).
+#   Le mode maintenance (entité "Mode maintenance", refusé pendant un
+#   mouvement, au démarrage ou en alarme) donne la main à l'application :
+#   toutes les entrées du robot sont ignorées, l'ESP32 n'envoie plus rien de
+#   lui-même (sauf l'arrêt d'urgence) et l'entrée robot 1 "mouvement terminé"
+#   reste à 0 pour que le robot attende.
+#   À la sortie, l'ESP32 relit le moteur (?85, ?90, ?96, ?99), remet K23/K37/
+#   K52 si besoin, reprend l'état réel (arrêt d'urgence, moteur désactivé),
+#   puis le robot reprend la main comme à la sortie du mode manuel : le
+#   moteur se remet dans l'état demandé par le robot (désactivé, ou 0°/180°).
+#   Mettre RECALE_APRES_MAINT à false dans la boucle de pilotage pour qu'il
+#   ne bouge pas tout seul à la sortie.
+
+esphome:
+  name: pr-v2-1
+  friendly_name: PR-V2 1
+  on_boot:
+    priority: 600
+    then:
+      - light.turn_on: { id: status_led, red: 100%, green: 0%, blue: 0%, brightness: 40% }
+
+esp32:
+  variant: esp32s3
+  framework:
+    type: esp-idf
+
+logger:
+
+# --- Garder ici la clé API générée par ESPHome pour cet appareil -------------
+api:
+  encryption:
+    key: "REMPLACER_PAR_LA_CLE_GENEREE_PAR_ESPHOME"
+
+ota:
+  - platform: esphome
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap:
+    ssid: PR-V2 1 Fallback Hotspot
+    password: "REMPLACER_MOT_DE_PASSE"
+  on_connect:
+    - light.turn_on:
+        id: status_led
+        red: 0%
+        green: 0%
+        blue: 100%
+        brightness: 40%
+  on_disconnect:
+    - light.turn_on:
+        id: status_led
+        red: 100%
+        green: 0%
+        blue: 0%
+        brightness: 40%
+
+captive_portal:
+
+# --- Composant externe : pont série arbitré (dépôt GitHub du projet) --------
+external_components:
+  - source: github://Nailaky/HAoolMuscle@main    # cherche dans esphome/components
+    components: [cm1_bridge]
+    refresh: 1h
+
+# --- LED d'état SK6812MINI (D1) sur IO38 -------------------------------------
+light:
+  - platform: esp32_rmt_led_strip
+    id: status_led
+    name: "LED d'état"
+    pin: GPIO38
+    num_leds: 1
+    chipset: SK6812
+    rgb_order: GRB
+    default_transition_length: 0s
+
+# --- Sorties vers les entrées digitales du robot UFactory 850 ---------------
+# Sortie ESP à 1 -> LED de l'optocoupleur allumée -> entrée robot tirée à 0 V
+# = entrée ACTIVE côté robot.
+#
+# Entrée robot 1 (GPIO8) = "MOUVEMENT TERMINÉ" :
+#   - passe à 0 dès que le robot change une de ses commandes (180°, +1°, -1°)
+#     ou qu'une commande arrive de Home Assistant ;
+#   - repasse à 1 seulement quand le moteur a CONFIRMÉ être en position
+#     (message Ux=8), ou s'il y était déjà ;
+#   - reste à 0 en cas d'alarme, d'arrêt d'urgence, de moteur désactivé,
+#     de position non atteinte ou de moteur qui ne répond pas ;
+#   - reste à 0 pendant le mode maintenance (l'application a la main).
+#
+# Entrée robot 2 (GPIO7) = "POSITION 180°" :
+#   - 1 = le moteur est à 180°, 0 = le moteur est à 0° ;
+#   - mise à jour seulement quand le moteur a CONFIRMÉ sa position (en même
+#     temps que l'entrée 1 passe à 1) : pendant un mouvement, elle garde la
+#     dernière position confirmée. Lire l'entrée 2 quand l'entrée 1 vaut 1.
+#   - les pas de calibration ±1° ne la changent pas.
+output:
+  - platform: gpio
+    id: out_robot_1
+    pin: GPIO8
+  - platform: gpio
+    id: out_robot_2
+    pin: GPIO7
+
+switch:
+  - platform: template
+    id: mode_manuel
+    name: "Mode manuel (Home Assistant a la main)"
+    icon: mdi:hand-back-right
+    optimistic: true
+    restore_mode: ALWAYS_OFF
+    turn_on_action:
+      - lambda: |-
+          id(cmd_queue).clear();
+          id(manual_req) = 1;
+    turn_off_action:
+      - lambda: |-
+          id(cmd_queue).clear();
+          id(manual_req) = 2;
+  - platform: gpio
+    id: sortie_robot_3
+    name: "Sortie vers robot 3"
+    icon: mdi:export
+    pin: GPIO6
+    restore_mode: ALWAYS_OFF
+  - platform: gpio
+    id: sortie_robot_4
+    name: "Sortie vers robot 4"
+    icon: mdi:export
+    pin: GPIO5
+    restore_mode: ALWAYS_OFF
+  # Mode maintenance : pilotable depuis HA et depuis Cool Muscle Studio
+  - platform: cm1_bridge
+    cm1_bridge_id: cm1
+    name: "Mode maintenance"
+    icon: mdi:wrench
+    entity_category: config
+
+# --- Liaison série avec le moteur (38400 bauds, 8N1 : défaut usine) ---------
+uart:
+  id: motor_uart
+  tx_pin: GPIO17
+  rx_pin: GPIO18
+  baud_rate: 38400
+  rx_buffer_size: 512
+
+# --- Pont TCP vers l'application Cool Muscle Studio --------------------------
+cm1_bridge:
+  id: cm1
+  uart_id: motor_uart
+  port: 6638
+  max_clients: 4
+  min_spacing: 3ms
+  maintenance_timeout: 60s      # sortie automatique si l'application disparaît (0s = jamais)
+  # allowed_ips: [192.168.234.0/24]   # limiter aux adresses de Home Assistant
+  on_line:
+    then:
+      - lambda: 'if (id(rx_lines).size() < 64) id(rx_lines).push_back(x);'
+
+# --- Mémoire partagée entre les commandes et la boucle de pilotage ----------
+# Entrées robot : GPIO11 = 180° (allumée) / 0° (éteinte), GPIO12 = +1°,
+#                 GPIO10 = -1°, GPIO9 = moteur désactivé tant qu'allumée
+# Sorties vers le robot (optocoupleurs TLP291, actives = entrée robot à 0 V) :
+#   GPIO8 -> entrée robot 1 : "mouvement terminé" (voir plus bas)
+#   GPIO7 -> entrée robot 2 : position confirmée, 1 = 180°, 0 = 0°
+#   GPIO6 -> entrée robot 3, GPIO5 -> entrée robot 4 :
+#   libres, pilotables depuis Home Assistant
+#
+# MODE MANUEL (interrupteur dans Home Assistant, éteint à chaque démarrage) :
+#   - allumé : TOUTES les entrées du robot sont ignorées (180°, +1°, -1°,
+#     désactiver), le moteur est réactivé et Home Assistant a la main ;
+#     l'entrée robot 1 "mouvement terminé" reste à 0 pour que le robot attende.
+#   - éteint : le robot reprend la main ; le moteur se remet dans l'état
+#     demandé par le robot (désactivé, ou position 0°/180°).
+# Codes de commande : 1 = aller à 180°   2 = retour à 0°
+#                     3 = calibration +1°  4 = calibration -1°
+#                     10 = définir le zéro ici
+globals:
+  - id: cmd_queue
+    type: std::vector<int>
+  - id: raw_queue            # lignes CML envoyées telles quelles
+    type: std::vector<std::string>
+  - id: rx_lines             # lignes reçues du moteur (remplies par cm1_bridge)
+    type: std::vector<std::string>
+  - id: reconfig_req
+    type: bool
+    initial_value: "false"
+  - id: base_mdeg            # position "0°" (calibration comprise), millidegrés
+    type: int64_t
+    initial_value: "0"
+  - id: side_b               # false = position 0°, true = position 180°
+    type: bool
+    initial_value: "false"
+  - id: target_mdeg          # consigne absolue en millidegrés
+    type: int64_t
+    initial_value: "0"
+  - id: target_pulses        # dernière consigne envoyée (impulsions)
+    type: int64_t
+    initial_value: "0"
+  - id: estop_req            # 1 = déclencher l'arrêt d'urgence, 2 = l'annuler
+    type: int
+    initial_value: "0"
+  - id: enable_req           # 1 = désactiver le moteur, 2 = le réactiver
+    type: int
+    initial_value: "0"
+  - id: manual_req           # 1 = entrer en mode manuel, 2 = en sortir
+    type: int
+    initial_value: "0"
+  - id: motor_disabled       # moteur désactivé (arbre libre), conservé au redémarrage
+    type: bool
+    restore_value: true
+    initial_value: "false"
+
+# --- Réglages modifiables depuis Home Assistant ------------------------------
+number:
+  - platform: template
+    id: vitesse_180
+    name: "Vitesse rotation 180°"
+    icon: mdi:speedometer
+    unit_of_measurement: "tr/min"
+    min_value: 1
+    max_value: 1000
+    step: 1
+    initial_value: 120
+    optimistic: true
+    restore_value: true
+    entity_category: config
+  - platform: template
+    id: acceleration_180
+    name: "Accélération rotation 180°"
+    icon: mdi:car-speed-limiter
+    unit_of_measurement: "tr/s²"
+    min_value: 1
+    max_value: 200
+    step: 1
+    initial_value: 10
+    optimistic: true
+    restore_value: true
+    entity_category: config
+  - platform: template
+    id: vitesse_1
+    name: "Vitesse calibration"
+    icon: mdi:speedometer-slow
+    unit_of_measurement: "tr/min"
+    min_value: 1
+    max_value: 200
+    step: 1
+    initial_value: 10
+    optimistic: true
+    restore_value: true
+    entity_category: config
+  - platform: template
+    id: acceleration_1
+    name: "Accélération calibration"
+    icon: mdi:car-speed-limiter
+    unit_of_measurement: "tr/s²"
+    min_value: 1
+    max_value: 200
+    step: 1
+    initial_value: 5
+    optimistic: true
+    restore_value: true
+    entity_category: config
+
+# --- Commandes depuis Home Assistant -----------------------------------------
+button:
+  - platform: template
+    name: "Aller à 180°"
+    icon: mdi:rotate-right
+    on_press:
+      - lambda: 'if (id(cmd_queue).size() < 32) id(cmd_queue).push_back(1);'
+  - platform: template
+    name: "Retour à 0°"
+    icon: mdi:rotate-left
+    on_press:
+      - lambda: 'if (id(cmd_queue).size() < 32) id(cmd_queue).push_back(2);'
+  # Clic : chaque appui = 1° (les appuis rapides s'additionnent)
+  - platform: template
+    name: "Calibration plus 1"
+    icon: mdi:chevron-right
+    on_press:
+      - lambda: 'if (id(cmd_queue).size() < 32) id(cmd_queue).push_back(3);'
+  - platform: template
+    name: "Calibration moins 1"
+    icon: mdi:chevron-left
+    on_press:
+      - lambda: 'if (id(cmd_queue).size() < 32) id(cmd_queue).push_back(4);'
+  # Maintien : appelé en boucle par la carte du tableau de bord tant que le
+  # doigt reste appuyé. Un seul pas en attente au maximum : le moteur
+  # s'arrête dès qu'on relâche.
+  - platform: template
+    name: "Calibration plus maintien"
+    icon: mdi:chevron-double-right
+    on_press:
+      - lambda: |-
+          for (int c : id(cmd_queue)) if (c == 3 || c == 4) return;
+          id(cmd_queue).push_back(3);
+  - platform: template
+    name: "Calibration moins maintien"
+    icon: mdi:chevron-double-left
+    on_press:
+      - lambda: |-
+          for (int c : id(cmd_queue)) if (c == 3 || c == 4) return;
+          id(cmd_queue).push_back(4);
+  - platform: template
+    name: "Définir le zéro ici"
+    icon: mdi:crosshairs-gps
+    on_press:
+      - lambda: 'if (id(cmd_queue).size() < 32) id(cmd_queue).push_back(10);'
+  - platform: template
+    name: "Lire la position"
+    icon: mdi:map-marker-question
+    on_press:
+      - lambda: 'id(raw_queue).push_back("?96.1");'
+  # Arrêt d'urgence verrouillé : le moteur s'arrête (décélération maximale)
+  # et TOUTES les commandes (robot et Home Assistant) sont ignorées jusqu'à
+  # "Annuler l'arrêt d'urgence". Rien ne repart tout seul à l'annulation.
+  # Fonctionne aussi pendant le mode maintenance.
+  - platform: template
+    name: "Arrêt d'urgence"
+    icon: mdi:alert-octagon
+    on_press:
+      - lambda: |-
+          id(cmd_queue).clear();
+          id(estop_req) = 1;
+  - platform: template
+    name: "Annuler l'arrêt d'urgence"
+    icon: mdi:alert-octagon-outline
+    on_press:
+      - lambda: 'id(estop_req) = 2;'
+  # Désactiver : coupe le courant du moteur (il ne chauffe plus, l'arbre
+  # tourne librement). Les commandes sont ignorées jusqu'à "Réactiver".
+  - platform: template
+    name: "Désactiver le moteur"
+    icon: mdi:power-off
+    on_press:
+      - lambda: |-
+          id(cmd_queue).clear();
+          id(enable_req) = 1;
+  - platform: template
+    name: "Réactiver le moteur"
+    icon: mdi:power
+    on_press:
+      - lambda: 'id(enable_req) = 2;'
+  - platform: template
+    name: "Reconfigurer le moteur"
+    icon: mdi:cog-refresh
+    entity_category: config
+    on_press:
+      - lambda: 'id(reconfig_req) = true;'
+  - platform: restart
+    name: "Redémarrer l'ESP32"
+
+# Champ texte : toute commande CML tapée ici est envoyée au moteur
+# (comme dans Control Room), ex. ?90.1  K44.1=100  ).1
+# En mode maintenance, seuls "*" et "*1" passent (l'application a la main).
+text:
+  - platform: template
+    id: commande_cml
+    name: "Commande CML"
+    icon: mdi:console-line
+    mode: text
+    max_length: 60
+    optimistic: true
+    set_action:
+      - lambda: 'if (!x.empty()) id(raw_queue).push_back(x);'
+
+# --- Entrées commandées par le robot (actives à 0 V) + état -----------------
+binary_sensor:
+  - platform: gpio
+    id: robot_180
+    name: "Commande robot 180°"
+    pin:
+      number: GPIO11
+      inverted: true
+      mode:
+        input: true
+        pullup: true
+    filters:
+      - delayed_on: 10ms    # anti-parasites : état stable 10 ms minimum
+      - delayed_off: 10ms
+    on_press:
+      - lambda: |-
+          if (id(mode_manuel).state) return;     // mode manuel : entrée ignorée
+          if (id(cmd_queue).size() < 32) id(cmd_queue).push_back(1);
+          id(out_robot_1).turn_off();
+          id(signal_termine).publish_state(false);
+    on_release:
+      - lambda: |-
+          if (id(mode_manuel).state) return;     // mode manuel : entrée ignorée
+          if (id(cmd_queue).size() < 32) id(cmd_queue).push_back(2);
+          id(out_robot_1).turn_off();
+          id(signal_termine).publish_state(false);
+  - platform: gpio
+    id: robot_1
+    name: "Commande robot 1°"
+    pin:
+      number: GPIO12
+      inverted: true
+      mode:
+        input: true
+        pullup: true
+    filters:
+      - delayed_on: 10ms
+      - delayed_off: 20ms
+    on_press:
+      - lambda: |-
+          if (id(mode_manuel).state) return;     // mode manuel : entrée ignorée
+          if (id(cmd_queue).size() < 32) id(cmd_queue).push_back(3);
+          id(out_robot_1).turn_off();
+          id(signal_termine).publish_state(false);
+  # Sortie robot -> GPIO10 : chaque impulsion = calibration -1°
+  - platform: gpio
+    id: robot_moins_1
+    name: "Commande robot -1°"
+    pin:
+      number: GPIO10
+      inverted: true
+      mode:
+        input: true
+        pullup: true
+    filters:
+      - delayed_on: 10ms
+      - delayed_off: 20ms
+    on_press:
+      - lambda: |-
+          if (id(mode_manuel).state) return;     // mode manuel : entrée ignorée
+          if (id(cmd_queue).size() < 32) id(cmd_queue).push_back(4);
+          id(out_robot_1).turn_off();
+          id(signal_termine).publish_state(false);
+  # Sortie robot -> GPIO9 : allumée = moteur désactivé (arbre libre, ne
+  # chauffe plus), éteinte = moteur réactivé. Les boutons Home Assistant
+  # "Désactiver / Réactiver le moteur" restent utilisables.
+  - platform: gpio
+    id: robot_desactive
+    name: "Commande robot désactiver moteur"
+    pin:
+      number: GPIO9
+      inverted: true
+      mode:
+        input: true
+        pullup: true
+    filters:
+      - delayed_on: 20ms
+      - delayed_off: 20ms
+    on_press:
+      - lambda: |-
+          if (id(mode_manuel).state) return;     // mode manuel : entrée ignorée
+          id(cmd_queue).clear();
+          id(enable_req) = 1;
+    on_release:
+      - lambda: |-
+          if (id(mode_manuel).state) return;
+          id(enable_req) = 2;
+  - platform: template
+    id: en_mouvement
+    name: "En mouvement"
+    icon: mdi:motion
+  - platform: template
+    id: signal_termine
+    name: "Signal robot 1 : mouvement terminé"
+    icon: mdi:check-circle-outline
+  - platform: template
+    id: signal_180
+    name: "Signal robot 2 : moteur à 180°"
+    icon: mdi:rotate-right
+  - platform: template
+    id: estop_actif
+    name: "Arrêt d'urgence actif"
+    icon: mdi:alert-octagon
+  - platform: template
+    id: moteur_desactive
+    name: "Moteur désactivé"
+    icon: mdi:power-off
+  - platform: cm1_bridge
+    cm1_bridge_id: cm1
+    connected:
+      name: "Application connectée"
+
+sensor:
+  - platform: template
+    id: position
+    name: "Position"
+    icon: mdi:angle-acute
+    unit_of_measurement: "°"
+    accuracy_decimals: 0
+    update_interval: never
+  - platform: template
+    id: calibration
+    name: "Correction de calibration"
+    icon: mdi:tune-variant
+    unit_of_measurement: "°"
+    accuracy_decimals: 0
+    update_interval: never
+  - platform: template
+    id: position_mesuree
+    name: "Position mesurée"
+    icon: mdi:ruler
+    unit_of_measurement: "°"
+    accuracy_decimals: 2
+    update_interval: never
+  - platform: template
+    id: code_etat
+    name: "Code d'état moteur"
+    icon: mdi:numeric
+    accuracy_decimals: 0
+    update_interval: never
+    entity_category: diagnostic
+  - platform: wifi_signal
+    name: "Signal Wi-Fi"
+    update_interval: 60s
+  - platform: cm1_bridge
+    cm1_bridge_id: cm1
+    connection_count:
+      name: "Clients connectés"
+
+text_sensor:
+  - platform: template
+    id: etat
+    name: "État"
+    icon: mdi:information-outline
+    update_interval: never
+  - platform: template
+    id: derniere_reponse
+    name: "Dernière réponse moteur"
+    icon: mdi:message-reply-text
+    update_interval: never
+    entity_category: diagnostic
+
+# --- Boucle de pilotage (toutes les 10 ms) -----------------------------------
+interval:
+  - interval: 10ms
+    then:
+      - lambda: |-
+          // ---------- réglages fixes ----------
+          const long PPR = 50000;            // impulsions/tour (K37 = 10)
+          const long SPEED_UNIT = 100;       // unité de S en imp/s (K37 = 10)
+          const int FAULT = 1 | 2 | 4 | 16 | 128 | 512;
+          const int KNUM[3] = {23, 37, 52};
+          const long KWANT[3] = {1, 10, 1};
+          // À la sortie du mode maintenance, si le moteur n'est pas à la position
+          // demandée par le robot : true = il y retourne (comme à la sortie du
+          // mode manuel), false = il ne bouge pas et "mouvement terminé" reste à 0.
+          const bool RECALE_APRES_MAINT = true;
+          const uint32_t now = millis();
+
+          // ---------- état interne (conservé entre deux passages) ----------
+          static int phase = 0;              // 0..7 = démarrage/resync, 10 = prêt
+          static uint32_t phase_t = 0;
+          static int tries = 0, k_index = 0;
+          static bool need_reset = false, force_cfg = false, motor_ok = false;
+          static long kval[100];
+          static bool kknown[100];
+          static int st = 0;                 // 0 repos, 1 mouvement, 2 alarme
+          static uint32_t move_start = 0, move_expected = 0, last_poll = 0;
+          static uint32_t alarm_t = 0, pos_poll_at = 0;
+          static bool saw_running = false, status_this_move = false, resync = false;
+          static int last_status = -1, recover_tries = 0, fault_count = 0;
+          static int64_t zero_ref = 0;       // base au moment du dernier zéro
+          static bool estop = false;         // arrêt d'urgence verrouillé
+          static bool was_maint = false;     // mode maintenance au passage précédent
+          static bool after_maint = false;   // resynchronisation après maintenance
+          static bool k_fixed = false;       // un K a été corrigé pendant la resync
+          static bool px_wanted = false;     // position attendue (resync)
+          static bool ux_sync = false;       // état réel attendu (resync)
+          static bool resume_pending = false; // reprise par le robot en attente
+          static uint32_t resume_at = 0;
+
+          // ---------- outils ----------
+          // Tout passe par le pont : file arbitrée, espacement, diffusion aux clients.
+          auto send = [&](const std::string &s) { id(cm1).send_local(s); };
+          // entrée robot 2 : position confirmée (1 = 180°, 0 = 0°)
+          auto set_side_out = [&](bool b) {
+            if (b) id(out_robot_2).turn_on(); else id(out_robot_2).turn_off();
+            if (!id(signal_180).has_state() || id(signal_180).state != b)
+              id(signal_180).publish_state(b);
+          };
+          // entrée robot 1 : "mouvement terminé"
+          // (quand le mouvement est confirmé, l'entrée 2 prend la position atteinte)
+          auto set_done = [&](bool v) {
+            if (id(mode_manuel).state) v = false;      // mode manuel : le robot attend
+            if (id(cm1).maintenance()) v = false;      // maintenance : le robot attend
+            if (v) set_side_out(id(side_b));
+            if (v) id(out_robot_1).turn_on(); else id(out_robot_1).turn_off();
+            if (!id(signal_termine).has_state() || id(signal_termine).state != v)
+              id(signal_termine).publish_state(v);
+          };
+          auto set_text = [&](const std::string &t) {
+            if (id(etat).state != t) id(etat).publish_state(t);
+          };
+          auto publish_pos = [&]() {
+            id(position).publish_state((double) (id(target_mdeg) - id(base_mdeg)) / 1000.0);
+            id(calibration).publish_state((double) (id(base_mdeg) - zero_ref) / 1000.0);
+          };
+          auto fault_text = [](int s) -> std::string {
+            std::string t = "Alarme :";
+            if (s & 1) t += " erreur de position";
+            if (s & 2) t += " survitesse/surtension";
+            if (s & 4) t += " surcharge";
+            if (s & 16) t += " moteur désactivé";
+            if (s & 128) t += " surchauffe";
+            if (s & 512) t += " arrêt d'urgence";
+            return t;
+          };
+          auto parse_num = [](const std::string &l, size_t from, long &v) -> bool {
+            size_t e = l.find('=', from);
+            if (e == std::string::npos) return false;
+            const char *p = l.c_str() + e + 1;
+            char *end = nullptr;
+            v = strtol(p, &end, 10);
+            return end != p;
+          };
+          auto finish_move = [&](const char *how, bool ok) {
+            st = 0;
+            if (ok) fault_count = 0;
+            id(en_mouvement).publish_state(false);
+            set_text("Prêt");
+            ESP_LOGI("cm1", "Mouvement terminé (%s), position %.0f°", how,
+                     (double) (id(target_mdeg) - id(base_mdeg)) / 1000.0);
+            pos_poll_at = now + 200;                // lecture de la position réelle
+          };
+          auto handle_status = [&](int s) {
+            last_status = s;
+            id(code_etat).publish_state(s);
+            if (id(cm1).maintenance()) return;         // l'application a la main
+            if (phase < 10) return;
+            if (ux_sync) {                             // après maintenance : état réel du moteur
+              ux_sync = false;
+              estop = (s & 512) != 0;
+              id(motor_disabled) = (s & 16) != 0;
+            }
+            if (estop || id(motor_disabled)) return;   // état voulu, pas une alarme
+            if (s & FAULT) {
+              if (st != 2) {
+                ESP_LOGW("cm1", "Alarme moteur Ux=%d", s);
+                bool recoverable = (s & (1 | 2 | 4)) && !(s & (16 | 128 | 512));
+                // après réactivation, on refait le mouvement interrompu (3 fois max)
+                resync = (st == 1) && recoverable && fault_count < 3;
+                if (resync) fault_count++;
+                // les pas de calibration en attente sont abandonnés,
+                // les ordres 0°/180° du robot sont conservés
+                std::vector<int> keep;
+                for (int c : id(cmd_queue)) if (c != 3 && c != 4) keep.push_back(c);
+                id(cmd_queue) = keep;
+                st = 2;
+                alarm_t = now;
+                recover_tries = 0;
+                set_done(false);
+                id(en_mouvement).publish_state(false);
+              }
+              set_text(fault_text(s));
+              return;
+            }
+            if (st == 2) {                             // alarme disparue
+              st = 0;
+              set_text("Prêt");
+              if (resync) { resync = false; id(cmd_queue).insert(id(cmd_queue).begin(), 20); }
+              return;
+            }
+            if (st == 1) {
+              status_this_move = true;
+              if (s == 0) { saw_running = true; return; }
+              if ((s & 8) && (saw_running || now - move_start > 30)) {
+                finish_move("Ux=8", true);
+                set_done(true);                        // mouvement confirmé
+              }
+            }
+          };
+          auto parse_line = [&](const std::string &l) {
+            motor_ok = true;
+            id(derniere_reponse).publish_state(l);
+            // paramètres K (réponse à ?90 et échos)
+            for (size_t i = 0; i + 1 < l.size(); i++) {
+              if (l[i] != 'K' || l[i + 1] < '0' || l[i + 1] > '9') continue;
+              size_t j = i + 1;
+              int num = 0;
+              while (j < l.size() && l[j] >= '0' && l[j] <= '9') num = num * 10 + (l[j++] - '0');
+              if (j < l.size() && l[j] == '.') { j++; while (j < l.size() && l[j] >= '0' && l[j] <= '9') j++; }
+              if (j < l.size() && l[j] == '=' && num < 100) {
+                const char *p = l.c_str() + j + 1;
+                char *end = nullptr;
+                long v = strtol(p, &end, 10);
+                if (end != p) { kval[num] = v; kknown[num] = true; }
+              }
+              i = j;
+            }
+            long v;
+            size_t p = l.find("Px");
+            if (p != std::string::npos && parse_num(l, p, v)) {
+              id(position_mesuree).publish_state((double) v * 360.0 / PPR - (double) id(base_mdeg) / 1000.0);
+              if (px_wanted) {                         // resync : la position lue devient la consigne
+                px_wanted = false;
+                id(target_pulses) = v;
+                id(target_mdeg) = llround((double) v * 360000.0 / PPR);
+                publish_pos();
+              }
+            }
+            // le moteur vient de (re)démarrer -> on refait la configuration
+            // (pas si la bannière répond à un ?85 envoyé par l'ESP32 ou par l'application)
+            if (phase == 10 && !id(cm1).maintenance() && l.find("FW") != std::string::npos &&
+                l.find("ID") != std::string::npos && !id(cm1).info_query_recent(2000)) {
+              ESP_LOGW("cm1", "Redémarrage du moteur détecté");
+              set_done(false);
+              id(cmd_queue).clear();
+              st = 0;
+              resync = false;
+              resume_pending = false;
+              id(en_mouvement).publish_state(false);
+              phase = 1;
+              phase_t = now;
+              return;
+            }
+            size_t u = l.find("Ux");
+            if (u != std::string::npos && parse_num(l, u, v)) handle_status((int) v);
+          };
+          auto profile_ms = [](double revs, double rpm, double acc) -> uint32_t {
+            double vel = rpm / 60.0;
+            double t = (revs < vel * vel / acc) ? 2.0 * sqrt(revs / acc) : revs / vel + vel / acc;
+            return (uint32_t) (t * 1000.0) + 20;
+          };
+          auto start_move = [&](int cmd) {
+            switch (cmd) {
+              case 1: id(side_b) = true; break;
+              case 2: id(side_b) = false; break;
+              case 3: id(base_mdeg) += 1000; break;
+              case 4: id(base_mdeg) -= 1000; break;
+              case 20: break;                       // refaire le mouvement interrompu
+              default: return;
+            }
+            id(target_mdeg) = id(base_mdeg) + (id(side_b) ? 180000 : 0);
+            int64_t prev = id(target_pulses);
+            id(target_pulses) = llround((double) id(target_mdeg) * PPR / 360000.0);
+            publish_pos();
+            int64_t d = id(target_pulses) - prev;
+            if (d < 0) d = -d;
+            if (d == 0 && cmd != 20) {
+              ESP_LOGI("cm1", "Déjà en position (%.0f°)", (double) (id(target_mdeg) - id(base_mdeg)) / 1000.0);
+              set_done(true);
+              return;
+            }
+            // grand déplacement -> profil "180°", petit -> profil "calibration"
+            bool big = (cmd == 20) || d > PPR / 36;
+            double rpm = big ? id(vitesse_180).state : id(vitesse_1).state;
+            double acc = big ? id(acceleration_180).state : id(acceleration_1).state;
+            if (!(rpm >= 1.0)) rpm = big ? 120.0 : 10.0;
+            if (!(acc >= 1.0)) acc = big ? 10.0 : 5.0;
+            long S = lround(rpm * PPR / 60.0 / SPEED_UNIT); if (S < 1) S = 1;
+            long A = lround(acc * PPR / 1000.0);            if (A < 1) A = 1;
+            if (A > 32767) A = 32767;
+            char b[40];
+            snprintf(b, sizeof(b), "S0.1=%ld", S); send(b);
+            snprintf(b, sizeof(b), "A0.1=%ld", A); send(b);
+            snprintf(b, sizeof(b), "P0.1=%ld", (long) id(target_pulses)); send(b);
+            send("^.1");
+            move_expected = profile_ms(d == 0 ? 0.5 : (double) d / PPR, rpm, acc);
+            move_start = last_poll = now;
+            saw_running = status_this_move = false;
+            st = 1;
+            id(en_mouvement).publish_state(true);
+            set_text("En mouvement");
+            const char *what = cmd == 1 ? "aller à 180°" : cmd == 2 ? "retour à 0°" :
+                               cmd == 3 ? "calibration +1°" : cmd == 4 ? "calibration -1°" : "reprise";
+            ESP_LOGI("cm1", "%s -> position %.0f°, calibration %+.0f°", what,
+                     (double) (id(target_mdeg) - id(base_mdeg)) / 1000.0,
+                     (double) (id(base_mdeg) - zero_ref) / 1000.0);
+          };
+
+          // ---------- 1. réception des réponses du moteur (via cm1_bridge) ----------
+          if (!id(rx_lines).empty()) {
+            std::vector<std::string> lines;
+            lines.swap(id(rx_lines));
+            for (auto &l : lines) parse_line(l);
+          }
+
+          // ---------- 1b. mode maintenance : l'application a la main ----------
+          // Refusé par le pont pendant un mouvement, le démarrage, la reprise ou une alarme.
+          id(cm1).set_busy(st == 1 || phase < 10 || resume_pending);
+          id(cm1).set_alarm(st == 2);
+          if (id(cm1).maintenance()) {
+            if (!was_maint) {
+              was_maint = true;
+              set_done(false);                          // le robot attend
+              id(en_mouvement).publish_state(false);
+              set_text("Maintenance (application)");
+              ESP_LOGW("cm1", "Mode maintenance : entrées du robot ignorées, envois suspendus");
+            }
+            // entrées du robot et commandes Home Assistant ignorées
+            id(cmd_queue).clear();
+            id(enable_req) = 0;
+            id(manual_req) = 0;
+            id(reconfig_req) = false;
+            // seul l'arrêt d'urgence passe
+            for (auto &r : id(raw_queue)) if (r == "*" || r == "*1") send(r);
+            id(raw_queue).clear();
+            if (id(estop_req) == 1) {
+              send("*");
+              estop = true;
+              id(estop_actif).publish_state(true);
+              ESP_LOGW("cm1", "ARRÊT D'URGENCE (pendant la maintenance)");
+            } else if (id(estop_req) == 2) {
+              send("*1");
+              estop = false;
+              id(estop_actif).publish_state(false);
+              ESP_LOGW("cm1", "Arrêt d'urgence annulé (pendant la maintenance)");
+            }
+            id(estop_req) = 0;
+            return;
+          }
+          if (was_maint) {                              // sortie : resynchronisation
+            was_maint = false;
+            after_maint = true;
+            k_fixed = false;
+            motor_ok = false;
+            id(cmd_queue).clear();
+            st = 0;
+            resync = false;
+            set_done(false);
+            id(en_mouvement).publish_state(false);
+            set_text("Resynchronisation...");
+            ESP_LOGI("cm1", "Sortie du mode maintenance : relecture du moteur");
+            phase = 1;
+            phase_t = now - 1500;                       // pas d'attente de démarrage
+          }
+
+          // ---------- 2. commandes CML manuelles (Home Assistant) ----------
+          for (auto &r : id(raw_queue)) send(r);
+          id(raw_queue).clear();
+
+          // ---------- 2b. arrêt d'urgence et désactivation ----------
+          if (id(estop_req) == 1) {
+            id(estop_req) = 0;
+            id(cmd_queue).clear();
+            send("*");                    // arrêt de tous les moteurs, décélération max
+            send("].1");                  // arrêt immédiat du mouvement en cours
+            estop = true;
+            st = 0;
+            resync = false;
+            set_done(false);
+            id(estop_actif).publish_state(true);
+            id(en_mouvement).publish_state(false);
+            set_text("Arrêt d'urgence");
+            ESP_LOGW("cm1", "ARRÊT D'URGENCE");
+            pos_poll_at = now + 500;
+          } else if (id(estop_req) == 2) {
+            id(estop_req) = 0;
+            id(cmd_queue).clear();
+            send("*1");
+            estop = false;
+            id(estop_actif).publish_state(false);
+            set_text(id(motor_disabled) ? "Moteur désactivé (arbre libre)" : "Prêt");
+            ESP_LOGW("cm1", "Arrêt d'urgence annulé");
+          }
+          if (id(manual_req) == 1) {                  // entrée en mode manuel
+            id(manual_req) = 0;
+            set_done(false);
+            ESP_LOGW("cm1", "Mode manuel activé : entrées du robot ignorées");
+            if (id(motor_disabled)) id(enable_req) = 2;   // Home Assistant a la main
+            else if (!estop && st == 0) set_text("Prêt (mode manuel)");
+          } else if (id(manual_req) == 2) {           // retour au robot
+            id(manual_req) = 0;
+            ESP_LOGW("cm1", "Mode manuel désactivé : le robot reprend la main");
+            if (id(robot_desactive).state) {
+              if (!id(motor_disabled)) id(enable_req) = 1;
+            } else if (id(motor_disabled)) {
+              id(enable_req) = 2;     // réactivation + recalage sur la demande du robot
+            } else if (phase == 10 && !estop) {
+              if (id(robot_180).state != id(side_b))
+                id(cmd_queue).push_back(id(robot_180).state ? 1 : 2);
+              else if (st == 0)
+                set_done(true);
+            }
+          }
+          if (id(enable_req) == 1) {
+            id(enable_req) = 0;
+            id(cmd_queue).clear();
+            send(").1");
+            id(motor_disabled) = true;
+            st = 0;
+            resync = false;
+            set_done(false);
+            id(moteur_desactive).publish_state(true);
+            id(en_mouvement).publish_state(false);
+            set_text(estop ? "Arrêt d'urgence" : "Moteur désactivé (arbre libre)");
+            ESP_LOGW("cm1", "Moteur désactivé");
+          } else if (id(enable_req) == 2) {
+            id(enable_req) = 0;
+            id(cmd_queue).clear();
+            send("(.1");
+            id(motor_disabled) = false;
+            resync = false;
+            if (st == 2) st = 0;
+            id(moteur_desactive).publish_state(false);
+            set_text(estop ? "Arrêt d'urgence" : "Prêt");
+            ESP_LOGW("cm1", "Moteur réactivé");
+            pos_poll_at = now + 300;
+            // se recaler sur la demande du robot (180° / 0°), au cas où elle
+            // a changé pendant que le moteur était désactivé
+            if (phase == 10 && !estop && !id(mode_manuel).state && id(robot_180).state != id(side_b))
+              id(cmd_queue).push_back(id(robot_180).state ? 1 : 2);
+            else
+              set_done(phase == 10 && !estop && !resume_pending);   // le moteur tient sa position
+          }
+
+          // ---------- 3. démarrage / configuration / resynchronisation ----------
+          if (phase < 10) {
+            switch (phase) {
+              case 0:
+                set_done(false);
+                set_text("Démarrage...");
+                phase_t = now;
+                phase = 1;
+                break;
+              case 1:                                   // laisse le moteur démarrer
+                if (now - phase_t > 1500) {
+                  for (int i = 0; i < 100; i++) kknown[i] = false;
+                  send("?85.1");
+                  tries = 1;
+                  phase_t = now;
+                  phase = 2;
+                }
+                break;
+              case 2:                                   // le moteur répond-il ?
+                if (motor_ok) {
+                  send("?90.1");
+                  phase_t = now;
+                  phase = 3;
+                } else if (now - phase_t > 600) {
+                  if (tries < 3) { send("?85.1"); tries++; phase_t = now; }
+                  else {
+                    ESP_LOGW("cm1", "Aucune réponse du moteur : mode temporisé");
+                    phase = 4; k_index = 0; need_reset = false; phase_t = now;
+                  }
+                }
+                break;
+              case 3:                                   // lecture des paramètres K
+                if (now - phase_t > 1500) { phase = 4; k_index = 0; need_reset = false; phase_t = now; }
+                break;
+              case 4:                                   // écriture si nécessaire
+                if (now - phase_t > 100) {
+                  phase_t = now;
+                  if (k_index < 3) {
+                    int n = KNUM[k_index];
+                    if (force_cfg || !kknown[n] || kval[n] != KWANT[k_index]) {
+                      char b[24];
+                      snprintf(b, sizeof(b), "K%d.1=%ld", n, KWANT[k_index]);
+                      ESP_LOGI("cm1", "Écriture %s", b);
+                      send(b);
+                      if (after_maint && kknown[n]) k_fixed = true;
+                      if (n == 37) need_reset = true;
+                    }
+                    k_index++;
+                  } else if (need_reset) {
+                    ESP_LOGI("cm1", "Redémarrage logiciel du moteur (K37)");
+                    send("|4.1");
+                    phase = 5;
+                  } else {
+                    phase = after_maint ? 7 : 6;
+                  }
+                }
+                break;
+              case 5:
+                if (now - phase_t > 3000) phase = after_maint ? 7 : 6;
+                break;
+              case 6:                                   // activation + origine
+                // au démarrage, c'est la sortie robot "désactiver" qui décide
+                id(motor_disabled) = id(robot_desactive).state;
+                send(id(motor_disabled) ? ").1" : "(.1");
+                send("|2.1");
+                // le moteur est là où le robot le demande : aucun mouvement
+                id(side_b) = id(robot_180).state;
+                id(target_mdeg) = 0;
+                id(target_pulses) = 0;
+                id(base_mdeg) = id(side_b) ? -180000 : 0;
+                zero_ref = id(base_mdeg);
+                id(cmd_queue).clear();
+                force_cfg = false;
+                resync = false;
+                fault_count = 0;
+                st = 0;
+                phase = 10;
+                publish_pos();
+                id(en_mouvement).publish_state(false);
+                id(moteur_desactive).publish_state(id(motor_disabled));
+                id(estop_actif).publish_state(estop);
+                set_side_out(id(side_b));                // position supposée au démarrage
+                set_done(motor_ok && !estop && !id(motor_disabled));
+                if (estop) set_text("Arrêt d'urgence");
+                else if (id(motor_disabled)) set_text("Moteur désactivé (arbre libre)");
+                else set_text(motor_ok ? "Prêt" : "Prêt (sans retour moteur)");
+                pos_poll_at = now + 300;
+                break;
+              case 7:                                   // après maintenance : position et état réels, sans |2
+                after_maint = false;
+                force_cfg = false;
+                resync = false;
+                fault_count = 0;
+                st = 0;
+                id(cmd_queue).clear();
+                px_wanted = motor_ok;
+                ux_sync = motor_ok;
+                if (motor_ok) { send("?96.1"); send("?99.1"); }
+                resume_pending = true;                  // laisse le temps aux réponses
+                resume_at = now + 600;
+                phase = 10;
+                id(en_mouvement).publish_state(false);
+                break;
+            }
+            return;
+          }
+
+          // ---------- 4. fonctionnement normal ----------
+          if (resume_pending) {                         // fin de maintenance : le robot reprend la main
+            if ((int32_t) (now - resume_at) < 0) return;
+            resume_pending = false;
+            px_wanted = false;
+            ux_sync = false;
+            if (k_fixed) ESP_LOGW("cm1", "Un paramètre K modifié en maintenance a été remis à sa valeur");
+            id(estop_actif).publish_state(estop);
+            bool manuel = id(mode_manuel).state;
+            if (!manuel && !estop) {                    // état demandé par le robot : désactivé ou non
+              bool veut_off = id(robot_desactive).state;
+              if (veut_off && !id(motor_disabled)) { send(").1"); id(motor_disabled) = true; }
+              else if (!veut_off && id(motor_disabled)) { send("(.1"); id(motor_disabled) = false; }
+            }
+            id(moteur_desactive).publish_state(id(motor_disabled));
+            if (estop) {
+              set_text("Arrêt d'urgence");
+            } else if (id(motor_disabled)) {
+              set_text("Moteur désactivé (arbre libre)");
+            } else if (manuel) {
+              set_text("Prêt (mode manuel)");
+            } else {
+              bool b = id(robot_180).state;
+              int64_t want = llround((double) (id(base_mdeg) + (b ? 180000 : 0)) * PPR / 360000.0);
+              int64_t d = want - id(target_pulses);
+              if (d < 0) d = -d;
+              if (d <= PPR / 720) {                     // à moins de 0,5° de la demande du robot
+                id(side_b) = b;
+                id(target_mdeg) = id(base_mdeg) + (b ? 180000 : 0);
+                publish_pos();
+                set_text(k_fixed ? "Prêt (configuration corrigée après maintenance)" : "Prêt");
+                set_done(true);
+              } else if (RECALE_APRES_MAINT) {
+                ESP_LOGW("cm1", "Après maintenance : retour à la position demandée par le robot");
+                id(cmd_queue).push_back(b ? 1 : 2);
+              } else {
+                set_text("Hors position après maintenance");
+              }
+            }
+            pos_poll_at = now + 300;
+          }
+          if (estop || id(motor_disabled)) {           // tout est bloqué
+            if (!id(cmd_queue).empty()) {
+              ESP_LOGW("cm1", "Commande ignorée : %s", estop ? "arrêt d'urgence" : "moteur désactivé");
+              id(cmd_queue).clear();
+            }
+            if (pos_poll_at != 0 && (int32_t) (now - pos_poll_at) >= 0) {
+              pos_poll_at = 0;
+              if (motor_ok) send("?96.1");
+            }
+            return;
+          }
+          if (st == 0) {
+            if (id(reconfig_req)) {
+              id(reconfig_req) = false;
+              force_cfg = true;
+              set_done(false);
+              set_text("Reconfiguration...");
+              phase = 4; k_index = 0; need_reset = false; phase_t = now;
+              return;
+            }
+            if (!id(cmd_queue).empty()) {
+              int cmd = id(cmd_queue).front();
+              id(cmd_queue).erase(id(cmd_queue).begin());
+              set_done(false);                          // nouvelle commande
+              if (cmd == 10) {                          // position actuelle = 0°
+                send("|2.1");
+                id(base_mdeg) = 0;
+                zero_ref = 0;
+                id(target_mdeg) = 0;
+                id(target_pulses) = 0;
+                id(side_b) = false;
+                publish_pos();
+                pos_poll_at = now + 200;
+                ESP_LOGI("cm1", "Zéro défini ici, calibration remise à 0");
+                set_done(true);
+              } else {
+                start_move(cmd);
+              }
+            } else if (pos_poll_at != 0 && (int32_t) (now - pos_poll_at) >= 0) {
+              pos_poll_at = 0;
+              if (motor_ok) send("?96.1");
+            }
+          } else if (st == 1) {
+            uint32_t el = now - move_start;
+            if (!motor_ok) {
+              if (el > move_expected + 300) finish_move("temporisé, pas de retour moteur", true);
+            } else {
+              if (el > move_expected + 150 && now - last_poll > 150) {
+                last_poll = now;
+                send("?99.1");
+              }
+              if (!status_this_move && el > move_expected + 1500) {
+                finish_move("temporisé, aucun message d'état", true);
+              } else if (el > move_expected + 5000) {
+                finish_move("délai dépassé", false);
+                set_text("Avertissement : position non atteinte");
+              }
+            }
+          } else if (st == 2) {
+            // surcharge / erreur de position / survitesse : réactivation automatique (3 essais)
+            if (now - alarm_t > 1000) {
+              alarm_t = now;
+              bool recoverable = (last_status & (1 | 2 | 4)) && !(last_status & (16 | 128 | 512));
+              if (recoverable && recover_tries < 3) {
+                recover_tries++;
+                ESP_LOGW("cm1", "Réactivation du moteur (essai %d)", recover_tries);
+                send("(.1");
+              }
+            }
+          }

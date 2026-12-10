@@ -118,6 +118,10 @@ void CM1Bridge::write_uart_() {
   ESP_LOGD(TAG, "> [%s] %s", item.origin.c_str(), item.line.c_str());
   this->broadcast_("TX " + std::to_string(now) + " " + item.origin + " " + item.line + "\n");
   this->last_tx_ms_ = now;
+  if (item.line.rfind("?85", 0) == 0) {
+    this->last_info_query_ms_ = now;
+    this->info_query_seen_ = true;
+  }
   // espacement : temps d'émission de la ligne (10 bits par octet) + marge configurée
   uint32_t baud = this->parent_ != nullptr ? this->parent_->get_baud_rate() : 38400;
   if (baud == 0)
@@ -149,6 +153,10 @@ void CM1Bridge::set_busy(bool busy) {
 }
 
 void CM1Bridge::set_alarm(bool alarm) { this->alarm_ = alarm; }
+
+bool CM1Bridge::info_query_recent(uint32_t window_ms) const {
+  return this->info_query_seen_ && millis() - this->last_info_query_ms_ < window_ms;
+}
 
 // ---------------------------------------------------------------------------- maintenance
 bool CM1Bridge::request_maintenance(bool on) {
